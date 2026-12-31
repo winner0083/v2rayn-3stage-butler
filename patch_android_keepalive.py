@@ -451,8 +451,27 @@ public class XrayBenchEngine {
     }
 
     public static File getXrayBinary(Context ctx) {
-        String nativeDir = ctx.getApplicationInfo().nativeLibraryDir;
-        return new File(nativeDir, "libxray.so");
+        File nativeFile = new File(ctx.getApplicationInfo().nativeLibraryDir, "libxray.so");
+        if (!nativeFile.exists()) return nativeFile;
+        // 2026-12-31 修复：Android 10+ nativeLibraryDir 为 noexec（只能 dlopen 不能 exec），
+        // ProcessBuilder 直接执行会失败导致全部节点 0 通（xray_start_fail）。
+        // 首次运行把二进制复制到 app 私有 filesDir（data 分区可执行）+ chmod 755。
+        File out = new File(ctx.getFilesDir(), "xray");
+        if (out.exists() && out.length() == nativeFile.length()) return out;
+        try {
+            java.io.InputStream is = new java.io.FileInputStream(nativeFile);
+            java.io.OutputStream os = new java.io.FileOutputStream(out);
+            byte[] buf = new byte[1 << 20];
+            int n;
+            while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
+            is.close();
+            os.close();
+            out.setExecutable(true, true);
+            out.setReadable(true, false);
+            return out;
+        } catch (Exception e) {
+            return nativeFile;
+        }
     }
 
     public static boolean isXrayAvailable(Context ctx) {
@@ -2074,6 +2093,62 @@ public class MainActivity extends BridgeActivity {
             } catch (Exception e) {
                 return "";
             }
+        }
+
+        // ===== 2026-12-31 大数据文件兜底：测试批次/跨轮汇总/Top500 库/拉取账本
+        // 写入应用私有文件，不受 WebView localStorage 配额限制——
+        // 解决「拉取节点一多报空间不足、测试结果无法保存」（原 localStorage 仅约 5-10MB）
+        private String savePrivateFile(String name, String json) {
+            try {
+                java.io.File f = new java.io.File(getFilesDir(), name);
+                java.io.FileWriter w = new java.io.FileWriter(f, false);
+                w.write(json == null ? "{}" : json);
+                w.close();
+                return "ok";
+            } catch (Exception e) {
+                return "err:" + e.getMessage();
+            }
+        }
+
+        private String loadPrivateFile(String name) {
+            try {
+                java.io.File f = new java.io.File(getFilesDir(), name);
+                if (!f.exists()) return "";
+                java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = r.readLine()) != null) sb.append(line);
+                r.close();
+                return sb.toString();
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public String saveBatchesDb(String json) { return savePrivateFile("batches_db.json", json); }
+        @JavascriptInterface
+        public String loadBatchesDb() { return loadPrivateFile("batches_db.json"); }
+        @JavascriptInterface
+        public String saveSummaryDb(String json) { return savePrivateFile("summary_db.json", json); }
+        @JavascriptInterface
+        public String loadSummaryDb() { return loadPrivateFile("summary_db.json"); }
+        @JavascriptInterface
+        public String saveTop500Db(String json) { return savePrivateFile("top500_db.json", json); }
+        @JavascriptInterface
+        public String loadTop500Db() { return loadPrivateFile("top500_db.json"); }
+        @JavascriptInterface
+        public String saveHarvestedBatches(String json) { return savePrivateFile("harvested_batches.json", json); }
+        @JavascriptInterface
+        public String loadHarvestedBatches() { return loadPrivateFile("harvested_batches.json"); }
+        @JavascriptInterface
+        public String clearBigData() {
+            String[] names = {"batches_db.json", "summary_db.json", "top500_db.json", "harvested_batches.json"};
+            int removed = 0;
+            for (String n : names) {
+                if (new java.io.File(getFilesDir(), n).delete()) removed++;
+            }
+            return "ok:" + removed;
         }
 
         @JavascriptInterface

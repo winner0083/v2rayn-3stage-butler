@@ -1832,8 +1832,16 @@
             </button>
           </div>
           <div class="btn-grid-2 stack-sm" style="margin-top:8px;">
+            <button class="btn btn-rose" onclick="purgeAllDeprecatedNodes()">
+              ⚡ 立即清理全部已检讨节点
+            </button>
             <button class="btn btn-rose" onclick="purgeExpiredSources()">
               🧹 清理3个月无成功源 (<span id="btnExpiredSrcCnt">0</span>)
+            </button>
+          </div>
+          <div class="btn-grid-2 stack-sm" style="margin-top:8px;">
+            <button class="btn btn-ghost" onclick="clearJunkDataNow()">
+              🧹 一键清理无用节点腾空间 (<span id="btnJunkEst">0KB</span>)
             </button>
             <button class="btn btn-ghost" onclick="importPcDiscoveredSources()">
               📥 导入 PC 已发现源
@@ -2388,6 +2396,48 @@
       } catch (_) {}
       return false;
     }
+
+    // ===== 2026-12-31 大数据原生文件兜底（Android 端不受 localStorage 配额限制，
+    // 解决「拉取节点一多报空间不足、测试结果无法保存」；旧 APK/PC 调试自动回退 localStorage）=====
+    const BIG_DATA_KEYS = {
+      batches:   { ls: "v2_batches_v2",           save: "saveBatchesDb",        load: "loadBatchesDb" },
+      summary:   { ls: "v2_summary_db_v1",        save: "saveSummaryDb",        load: "loadSummaryDb" },
+      top500:    { ls: "v2_top500_db_v1",         save: "saveTop500Db",         load: "loadTop500Db" },
+      harvested: { ls: "v2_harvested_batches_v1", save: "saveHarvestedBatches", load: "loadHarvestedBatches" }
+    };
+    function nativeBigBridgeReady(which) {
+      const cfg = BIG_DATA_KEYS[which];
+      if (!cfg) return false;
+      try {
+        return Boolean(window.AndroidKeepAlive && typeof window.AndroidKeepAlive[cfg.save] === "function");
+      } catch (_) { return false; }
+    }
+    function nativeSaveBig(which, valStr) {
+      const cfg = BIG_DATA_KEYS[which];
+      if (!cfg || !nativeBigBridgeReady(which)) return false;
+      try {
+        const ok = String(window.AndroidKeepAlive[cfg.save](valStr)).startsWith("ok");
+        // 迁移成功即释放 localStorage 配额（旧版本遗留的大数据 key 不再占用）
+        if (ok) { try { localStorage.removeItem(cfg.ls); } catch (_) {} }
+        return ok;
+      } catch (_) { return false; }
+    }
+    function nativeLoadBig(which) {
+      const cfg = BIG_DATA_KEYS[which];
+      if (!cfg || !nativeBigBridgeReady(which)) return null;
+      try {
+        const raw = window.AndroidKeepAlive[cfg.load]();
+        if (raw) return raw;
+      } catch (_) {}
+      return null;
+    }
+    function nativeClearBigData() {
+      try {
+        if (window.AndroidKeepAlive && typeof window.AndroidKeepAlive.clearBigData === "function") {
+          window.AndroidKeepAlive.clearBigData();
+        }
+      } catch (_) {}
+    }
     function nativeLoadAppState() {
       try {
         if (window.AndroidKeepAlive && typeof window.AndroidKeepAlive.loadAppState === "function") {
@@ -2603,14 +2653,15 @@
     }
 
     // ---- 跨轮合并汇总数据库 SUMMARY_DB + 拉取批次采集账本 harvestedBatches ----
-    const SUMMARY_DB = JSON.parse(localStorage.getItem("v2_summary_db_v1") || "{}");
-    const harvestedBatches = JSON.parse(localStorage.getItem("v2_harvested_batches_v1") || "{}");
+    // 2026-12-31 大数据改原生文件优先（Android 不受 localStorage 配额限制），旧 APK/PC 自动回退 localStorage
+    const SUMMARY_DB = JSON.parse(nativeLoadBig("summary") || localStorage.getItem("v2_summary_db_v1") || "{}");
+    const harvestedBatches = JSON.parse(nativeLoadBig("harvested") || localStorage.getItem("v2_harvested_batches_v1") || "{}");
     // 2026-11-11 新增「Top500 库」：每日 Top500 自动入库（含日期/去重/可重测）
     let TOP500_DB = {};
-    try { TOP500_DB = JSON.parse(localStorage.getItem("v2_top500_db_v1") || "{}"); } catch (_) { TOP500_DB = {}; }
+    try { TOP500_DB = JSON.parse(nativeLoadBig("top500") || localStorage.getItem("v2_top500_db_v1") || "{}"); } catch (_) { TOP500_DB = {}; }
 
     function saveTop500Db() {
-      safeSetLocalStorage("v2_top500_db_v1", JSON.stringify(TOP500_DB));
+      if (!nativeSaveBig("top500", JSON.stringify(TOP500_DB))) safeSetLocalStorage("v2_top500_db_v1", JSON.stringify(TOP500_DB));
     }
 
     function safeSetLocalStorage(key, valStr) {
@@ -2650,10 +2701,10 @@
     }
 
     function saveSummaryDb() {
-      safeSetLocalStorage("v2_summary_db_v1", JSON.stringify(SUMMARY_DB));
+      if (!nativeSaveBig("summary", JSON.stringify(SUMMARY_DB))) safeSetLocalStorage("v2_summary_db_v1", JSON.stringify(SUMMARY_DB));
     }
     function saveHarvestedBatches() {
-      safeSetLocalStorage("v2_harvested_batches_v1", JSON.stringify(harvestedBatches));
+      if (!nativeSaveBig("harvested", JSON.stringify(harvestedBatches))) safeSetLocalStorage("v2_harvested_batches_v1", JSON.stringify(harvestedBatches));
     }
 
     function saveState() {
@@ -2663,7 +2714,8 @@
       safeSetLocalStorage("v2_rank_weights", JSON.stringify(state.rankWeights));
       safeSetLocalStorage("v2_deprecated_v2", JSON.stringify(state.deprecatedNodes));
       safeSetLocalStorage("v2_purged_cnt", String(state.purgedHistoryCount));
-      safeSetLocalStorage("v2_batches_v2", JSON.stringify(BATCH_DB));
+      // 2026-12-31 大数据改原生文件优先（Android），localStorage 只留小配置，缓解配额压力
+      if (!nativeSaveBig("batches", JSON.stringify(BATCH_DB))) safeSetLocalStorage("v2_batches_v2", JSON.stringify(BATCH_DB));
       saveSummaryDb();
       saveHarvestedBatches();
       nativeSaveAppState();   // 原生文件兜底（Android，容量不受 localStorage 配额限制）
@@ -2921,7 +2973,8 @@
 
     function loadPersistedBatches() {
       try {
-        const raw = localStorage.getItem("v2_batches_v2");
+        // 2026-12-31 原生文件优先，旧 APK/PC 回退 localStorage
+        const raw = nativeLoadBig("batches") || localStorage.getItem("v2_batches_v2");
         if (raw) {
           const saved = JSON.parse(raw);
           Object.keys(saved).forEach(k => { BATCH_DB[k] = saved[k]; });
@@ -5214,7 +5267,8 @@
                 lines.push(`    client-fingerprint: ${yamlStr(p.params.fp || "chrome")}`);
                 lines.push(`    reality-opts:`);
                 lines.push(`      public-key: ${yamlStr(pk)}`);
-                if (p.params.sid) lines.push(`      short-id: ${yamlStr(p.params.sid)}`);
+                const sidT = String(p.params.sid || "").trim();   // 2026-12-31 sid 去首尾空白（源数据常带 %20 尾空格，mihomo 校验 16 位 hex 会拒绝）
+                if (sidT) lines.push(`      short-id: ${yamlStr(sidT)}`);
               } else {
                 lines.push(`    servername: ${yamlStr(p.params.sni || p.params.host || "")}`);
               }
@@ -5277,7 +5331,8 @@
                   if (p.params.fp) lines.push(`    client-fingerprint: ${yamlStr(p.params.fp)}`);
                   lines.push(`    reality-opts:`);
                   lines.push(`      public-key: ${yamlStr(pk)}`);
-                  if (p.params.sid) lines.push(`      short-id: ${yamlStr(p.params.sid)}`);
+                  const sidT2 = String(p.params.sid || "").trim();   // 2026-12-31 sid 去首尾空白
+                  if (sidT2) lines.push(`      short-id: ${yamlStr(sidT2)}`);
                 }
               }
               break;
@@ -5389,7 +5444,7 @@
                   enabled: true,
                   server_name: p.params.sni || "",
                   utls: { enabled: true, fingerprint: p.params.fp || "chrome" },
-                  reality: { enabled: true, public_key: pk, short_id: p.params.sid || "" }
+                  reality: { enabled: true, public_key: pk, short_id: String(p.params.sid || "").trim() }
                 };
               } else {
                 o.tls = { enabled: true, server_name: p.params.sni || "", insecure: true };
@@ -5439,7 +5494,7 @@
                     enabled: true,
                     server_name: p.params.sni || p.params.host || "",
                     utls: { enabled: true, fingerprint: p.params.fp || "chrome" },
-                    reality: { enabled: true, public_key: pk, short_id: p.params.sid || "" }
+                    reality: { enabled: true, public_key: pk, short_id: String(p.params.sid || "").trim() }
                   };
                 } else {
                   o.tls = { enabled: true, server_name: p.params.sni || p.params.host || "", insecure: true };
@@ -6184,8 +6239,22 @@
     // 9.8 🌐 全网智能猎源扫描器 (GitHub / YouTube / 全网聚合 -> 转换成 App 源入库)
     // =========================================================================
     // 2026-11-11 扩容：GitHub 原始订阅 + Telegram 频道（来源：PC 端 v2rayn-auto 每日发现）
-    const HUNTER_GITHUB_QUERIES = ["v2ray free config", "free v2ray nodes", "clash subscription free", "sing-box free nodes", "v2ray 订阅", "免费节点", "vless subscription", "proxy nodes daily"];
+    // 2026-12-31 对齐本地 fetch_sources.py GH_QUERIES：6→16→18 组（2026-12-28 扩大：
+    // 新增 "free v2ray nodes github" / "免费节点订阅 每日更新"，覆盖以 GitHub 为题的订阅仓库与中文订阅查询组）
+    const HUNTER_GITHUB_QUERIES = [
+      "v2ray free nodes", "clash subscribe free", "free vpn subscription", "sing-box free nodes",
+      "proxy nodes daily", "vmess trojan free", "v2ray 订阅", "免费节点",
+      "clash 节点 订阅", "节点分享", "free proxy list daily", "ssr ss free nodes",
+      "trojan nodes free", "hysteria2 free nodes", "v2rayN 节点", "free nodes update",
+      "free v2ray nodes github", "免费节点订阅 每日更新"
+    ];
     const HUNTER_YOUTUBE_QUERIES = ["v2ray free config github", "v2ray 节点 订阅 每日更新", "clash subscription free nodes", "free v2ray nodes daily", "sing-box free config", "v2rayN 订阅链接 分享", "免费节点 高速 稳定 2026", "vless trojan free subscription"];
+    // 2026-12-31 GitLab 匿名搜索通道（对齐 fetch_sources.py GL_QUERIES 10 组 + GL_FILE_EXT/HINT/SKIP）
+    const HUNTER_GITLAB_QUERIES = ["v2ray", "v2ray subscription", "clash subscribe", "free nodes",
+      "sing-box", "proxy nodes", "vmess trojan", "shadowrocket", "v2ray 订阅", "免费节点"];
+    const GITLAB_FILE_EXT = [".txt", ".yaml", ".yml", ".json", ".conf", ".md", ".list"];
+    const GITLAB_FILE_HINT = ["sub", "node", "list", "v2ray", "vmess", "trojan", "singbox", "sing-box", "clash", "share", "free", "proxy"];
+    const GITLAB_FILE_SKIP = ["rule", "ruleset", "acl", "provider", "license", "contributing", "changelog", "readme"];
     const HUNTER_CANDIDATE_POOL = [
       { channel: "github", name: "GH-1:mahdibland/V2RayAggregator/HEAD/sub/sub_merge.txt", url: "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/HEAD/sub/sub_merge.txt", group: "GitHub挖掘" },
       { channel: "github", name: "GH-2:peasoft/NoMoreWalls/HEAD/list.txt", url: "https://raw.githubusercontent.com/peasoft/NoMoreWalls/HEAD/list.txt", group: "GitHub挖掘" },
@@ -6339,6 +6408,19 @@
       { channel: "github", name: "GH-150:radiobz/my_free_node/HEAD/sub.txt", url: "https://raw.githubusercontent.com/radiobz/my_free_node/HEAD/sub.txt", group: "GitHub挖掘" },
       { channel: "github", name: "GH-151:nodesradar/nodesradar-zh/HEAD/README.md", url: "https://raw.githubusercontent.com/nodesradar/nodesradar-zh/HEAD/README.md", group: "GitHub挖掘" },
       { channel: "github", name: "GH-152:nodesradar/nodesradar-en/HEAD/README.md", url: "https://raw.githubusercontent.com/nodesradar/nodesradar-en/HEAD/README.md", group: "GitHub挖掘" },
+      // 2026-12-31 对齐本地 v2rayn-auto 主源 RAW_SOURCES（fetch_sources.py L44-78），补入 APP 候选池缺失的日更主力仓库
+      { channel: "github", name: "GH-153:hello-world-1989/cn-news/HEAD/end-gfw-together", url: "https://raw.githubusercontent.com/hello-world-1989/cn-news/HEAD/end-gfw-together", group: "GitHub挖掘" },
+      { channel: "github", name: "GH-154:hello-world-1989/cn-news/HEAD/clash.yaml", url: "https://raw.githubusercontent.com/hello-world-1989/cn-news/HEAD/clash.yaml", group: "GitHub挖掘" },
+      { channel: "github", name: "GH-155:hello-world-1989/cn-news/HEAD/server.txt", url: "https://raw.githubusercontent.com/hello-world-1989/cn-news/HEAD/server.txt", group: "GitHub挖掘" },
+      { channel: "github", name: "GH-156:WLget/V2Ray_configs_64/HEAD/ConfigSub_list.txt", url: "https://raw.githubusercontent.com/WLget/V2Ray_configs_64/HEAD/ConfigSub_list.txt", group: "GitHub挖掘" },
+      { channel: "github", name: "GH-157:junjun266/FreeProxyGo/HEAD/READEME.md", url: "https://raw.githubusercontent.com/junjun266/FreeProxyGo/HEAD/READEME.md", group: "GitHub挖掘", isHtmlPage: true },
+      { channel: "github", name: "GH-158:shaoyouvip/free/HEAD/all.yaml", url: "https://raw.githubusercontent.com/shaoyouvip/free/HEAD/all.yaml", group: "GitHub挖掘" },
+      { channel: "github", name: "GH-159:shaoyouvip/free/HEAD/base64.txt", url: "https://raw.githubusercontent.com/shaoyouvip/free/HEAD/base64.txt", group: "GitHub挖掘" },
+      { channel: "github", name: "GH-160:wenxig/dongtai-sub/HEAD/data/sub.txt", url: "https://raw.githubusercontent.com/wenxig/dongtai-sub/HEAD/data/sub.txt", group: "GitHub挖掘" },
+      { channel: "github", name: "GH-161:wenxig/dongtai-sub/HEAD/data/sub.yaml", url: "https://raw.githubusercontent.com/wenxig/dongtai-sub/HEAD/data/sub.yaml", group: "GitHub挖掘" },
+      { channel: "github", name: "GH-162:cbusifabcap/daily_free_vpn/HEAD/sub/URI.yml", url: "https://raw.githubusercontent.com/cbusifabcap/daily_free_vpn/HEAD/sub/URI.yml", group: "GitHub挖掘" },
+      { channel: "github", name: "GH-163:cbusifabcap/daily_free_vpn/HEAD/sub/mihomo.yml", url: "https://raw.githubusercontent.com/cbusifabcap/daily_free_vpn/HEAD/sub/mihomo.yml", group: "GitHub挖掘" },
+      { channel: "github", name: "GH-164:cbusifabcap/daily_free_vpn/HEAD/sub/sing-box.yml", url: "https://raw.githubusercontent.com/cbusifabcap/daily_free_vpn/HEAD/sub/sing-box.yml", group: "GitHub挖掘" },
       { channel: "web", name: "TG-jisou2", url: "https://t.me/s/jisou2", group: "TG频道聚合", isHtmlPage: true },
       { channel: "web", name: "TG-qandshekannn", url: "https://t.me/s/qandshekannn", group: "TG频道聚合", isHtmlPage: true },
       { channel: "web", name: "TG-webproxy", url: "https://t.me/s/webproxy", group: "TG频道聚合", isHtmlPage: true },
@@ -6450,6 +6532,19 @@
         extraChunks.push(...extractYoutubeShortDescriptions(text));
       }
 
+      // 1b. 2026-12-31 修复：YouTube watch 页简介已移入登录态/API（shortDescription 常为空串），
+      // 搜索页 descriptionSnippet（简介片段 ~150 字符）仍含订阅链接/域名线索，一并提取兜底
+      if (text.includes('"descriptionSnippet"')) {
+        const snipMatches = [...text.matchAll(/"descriptionSnippet":\{"runs":\[(.*?)\]\}/g)];
+        for (const m of snipMatches) {
+          try {
+            const runs = [...m[1].matchAll(/\{"text":"((?:[^"\\]|\\.)*)"/g)].map(x => x[1].replace(/\\u0026/g, "&").replace(/\\\//g, "/"));
+            const joined = runs.join("");
+            if (joined.trim().length > 10) extraChunks.push(joined);
+          } catch (_) {}
+        }
+      }
+
       // 2. Decode YouTube redirect links (supports both &q= and \u0026q= and double-encoded URLs)
       const redirMatches = text.match(/youtube\.com\\?\/redirect\?[^"'\s<>\\]{10,400}/gi) || [];
       redirMatches.forEach(r => {
@@ -6465,9 +6560,16 @@
       });
 
       // 3. For massive YouTube HTML pages (>150KB), only scan the extracted description & redirect chunks instead of 1.5MB of player JS!
-      const targetScanText = isYoutubeFullHtml
+      let targetScanText = isYoutubeFullHtml
         ? extraChunks.join("\n")
         : ((extraChunks.length > 0 ? extraChunks.join("\n") + "\n" : "") + text.replace(/\\\//g, "/").replace(/\\u0026/g, "&"));
+
+      // 2026-12-31 裸域名补协议：YouTube 简介/片段常写 "t.me/xxx"、"github.com/xxx" 无协议前缀，
+      // 补 https:// 供下方 URL 提取与 TG 频道 / GitHub 仓库二级下钻复用
+      targetScanText = targetScanText.replace(
+        /(^|[^\w:./-])((?:t\.me|github\.com|gitee\.com|gitlab\.com|raw\.githubusercontent\.com)\/[^\s"'<>,;`|\\]+)/g,
+        (mm, pre, dom) => pre + "https://" + dom
+      );
 
       // 4. Extract candidate subscription URLs & secondary page targets (GitHub repo homepages / Telegram channel links)
       const urlRegex = /https?:\/\/[^\s"'<>`|\\)\]]+/gi;
@@ -6678,6 +6780,72 @@
       }
     }
 
+    // ===== 2026-12-31 GitLab 猎源通道工具（对齐本地 discover_gitlab_sources）=====
+    async function fetchWithRetryRaw(url, maxRetries = 5, retryDelayMs = 1500) {
+      let last = null;
+      for (let i = 0; i < maxRetries; i++) {
+        if (taskCtrl.cancelled) break;
+        try {
+          const res = await probeUrlDualChannel(url);
+          if (res && res.body && res.body.trim()) return res;
+          last = res;
+        } catch (_) { last = null; }
+        await sleep(retryDelayMs);
+      }
+      return last;
+    }
+
+    function isGitlabSubFile(path) {
+      const lower = String(path || "").toLowerCase();
+      const name = lower.split("/").pop() || "";
+      if (!name) return false;
+      if (lower.includes(".github/") || lower.startsWith(".")) return false;
+      if (!GITLAB_FILE_EXT.some(ext => name.endsWith(ext))) return false;
+      if (GITLAB_FILE_SKIP.some(k => name.includes(k))) return false;
+      return GITLAB_FILE_HINT.some(h => name.includes(h));
+    }
+
+    async function gitlabListFiles(pathWithNs) {
+      // 2026-12-31 修复：GitLab raw 只认分支名/commit（HEAD 无效会 404），
+      // tree API 返回成功 ref 供 raw URL 使用（main→master 逐级尝试）
+      const enc = encodeURIComponent(pathWithNs);
+      for (const ref of ["main", "master", "HEAD"]) {
+        if (taskCtrl.cancelled) break;
+        try {
+          const res = await fetchWithRetryRaw(`https://gitlab.com/api/v4/projects/${enc}/repository/tree?per_page=100&ref=${ref}`, 3, 1000);
+          if (res && res.body && res.body.trim().startsWith("[")) {
+            const arr = JSON.parse(res.body);
+            const paths = (arr || []).map(it => it && it.path).filter(Boolean);
+            if (paths.length) return { files: paths, ref };
+          }
+        } catch (_) {}
+      }
+      return { files: [], ref: "main" };
+    }
+
+    // ===== 2026-12-31 InnerTube API 通道（YouTube 猎源补强）=====
+    // 根因：YouTube 未登录 watch 页的 shortDescription 已移入登录态（实测空串），
+    // 用官方网页版公开 player API 拿完整简介（含 t.me/订阅链接）。
+    // WebView 直连不通/失败时返回空串自动退化，不影响主流程。
+    const YOUTUBE_INNERTUBE_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
+    async function fetchInnerTubePlayerDesc(videoId) {
+      try {
+        if (typeof fetch !== "function") return "";
+        const res = await fetch(`https://www.youtube.com/youtubei/v1/player?key=${YOUTUBE_INNERTUBE_KEY}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            videoId,
+            context: { client: { clientName: "WEB", clientVersion: "2.20240101.00.00", hl: "en", gl: "US" } }
+          })
+        });
+        if (!res.ok) return "";
+        const j = await res.json();
+        const desc = (j && j.videoDetails && j.videoDetails.shortDescription) || "";
+        return String(desc).trim();
+      } catch (_) { return ""; }
+    }
+
     async function runSourceHunter(channel = "all") {
       const kw = (document.getElementById("hunterKeywordInput")?.value || "v2ray free sub").trim();
       const statusSub = document.getElementById("hunterStatusSub");
@@ -6716,6 +6884,75 @@
                   isHtmlPage: true
                 });
               });
+            } else {
+              // 2026-12-31 加强：匿名 API 限流(403)/不可达时降级 GitHub 网页搜索
+              // （网页版无需 token、配额远宽于 API，HTML 直接解析仓库列表）
+              const webSearchUrl = `https://github.com/search?q=${encodeURIComponent(q)}&type=repositories`;
+              const webRes = await probeUrlDualChannel(webSearchUrl);
+              if (webRes && webRes.body && webRes.body.length > 5000) {
+                const repoLinks = [...webRes.body.matchAll(/href="\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?:\/|"|\?)/g)];
+                const seenRepos = new Set();
+                const badOwners = ["settings", "orgs", "topics", "trending", "sponsors", "features", "collections", "marketplace", "login", "signup", "search", "explore", "notifications", "sponsors", "features", "pricing"];
+                let wb = 0;
+                for (const m of repoLinks) {
+                  const fn = m[1];
+                  const owner = fn.split("/")[0];
+                  if (badOwners.includes(owner)) continue;
+                  if (seenRepos.has(fn)) continue;
+                  seenRepos.add(fn);
+                  candidateTargets.push({
+                    channel: "github",
+                    name: `GH网页-${fn}`,
+                    url: `https://raw.githubusercontent.com/${fn}/HEAD/README.md`,
+                    group: "GitHub挖掘",
+                    isHtmlPage: true
+                  });
+                  if (++wb >= 6) break;
+                }
+              }
+            }
+          } catch (_) {}
+        }
+      }
+
+      // 1b. GitLab anonymous search（2026-12-31 对齐本地 discover_gitlab_sources：
+      //     10 组关键词按天轮转 1 组 + 用户自定义词；匿名 API 重试 5 次（2026-12-28 3→5）；
+      //     预算 max_projects=3 / 每项目最多 2 个订阅文件，控制手机端请求量）
+      if (channel === "all" || channel === "gitlab") {
+        updateGlobalTaskProgress("正在搜索 GitLab 最新节点仓库...", 22);
+        const dayIdx = new Date().getDate();
+        const glQueries = [HUNTER_GITLAB_QUERIES[dayIdx % HUNTER_GITLAB_QUERIES.length]];
+        if (kw && kw !== "v2ray free sub") glQueries.push(kw);
+        for (const q of glQueries) {
+          if (taskCtrl.cancelled) break;
+          try {
+            const glSearchUrl = `https://gitlab.com/api/v4/projects?search=${encodeURIComponent(q)}&order_by=last_activity_at&per_page=20`;
+            const glRes = await fetchWithRetryRaw(glSearchUrl, 5);
+            if (glRes && glRes.body && glRes.body.trim().startsWith("[")) {
+              const projects = JSON.parse(glRes.body);
+              let glProjBudget = 3;
+              for (const p of (projects || [])) {
+                if (taskCtrl.cancelled || glProjBudget <= 0) break;
+                const pwn = p && p.path_with_namespace;
+                if (!pwn || !/v2ray|clash|sing|node|proxy|sub|vpn/i.test(pwn)) continue;
+                glProjBudget--;
+                const filesRes = await gitlabListFiles(pwn);
+                const files = filesRes.files || [];
+                const glRef = filesRes.ref || "main";
+                let glFileBudget = 2;
+                for (const f of (files || [])) {
+                  if (taskCtrl.cancelled || glFileBudget <= 0) break;
+                  if (!isGitlabSubFile(f)) continue;
+                  glFileBudget--;
+                  candidateTargets.push({
+                    channel: "gitlab",
+                    name: `GL-${pwn}/${f}`,
+                    url: `https://gitlab.com/${pwn}/-/raw/${glRef}/${f}`,
+                    group: "GitLab挖掘",
+                    isHtmlPage: f.toLowerCase().endsWith(".md")
+                  });
+                }
+              }
             }
           } catch (_) {}
         }
@@ -6745,22 +6982,27 @@
                   candidateTargets.push({ channel: "youtube", name: item.name, url: item.url, group: "YouTube猎源", isHtmlPage: item.type === "page_url" });
                 }
               });
-              // Extract top 8 videoIds from YouTube search and inspect their watch pages
+              // Extract top videoIds from YouTube search and inspect their watch pages
+              // 2026-12-31 预算收紧 8→5：视频页 15s 超时，8 个会拖垮整轮（保持手机端单轮 3-6 分钟预算）
               const vidMatches = [...ytRes.body.matchAll(/"videoId":"([a-zA-Z0-9_-]{11})"/g)].map(m => m[1]);
-              const uniqueVids = [...new Set(vidMatches)].slice(0, 8);
+              const uniqueVids = [...new Set(vidMatches)].slice(0, 5);
               for (const vid of uniqueVids) {
                 if (taskCtrl.cancelled || ytDynamicTargets >= 12) break;
                 const watchRes = await probeUrlDualChannel(`https://www.youtube.com/watch?v=${vid}`);
-                if (watchRes && watchRes.body) {
-                  const items = extractSubscriptionUrlsAndNodesFromText(watchRes.body, `YT视频-${vid}`, "youtube");
-                  items.forEach(it => {
-                    if (it.type === "inline_nodes" && it.nodeCount > 0) upsertHuntedItem(it, existingUrls);
-                    else if ((it.type === "sub_url" || it.type === "page_url") && ytDynamicTargets < 12) {
-                      ytDynamicTargets++;
-                      candidateTargets.push({ channel: "youtube", name: it.name, url: it.url, group: "YouTube猎源", isHtmlPage: it.type === "page_url" });
-                    }
-                  });
-                }
+                let ytScan = (watchRes && watchRes.body) || "";
+                // 2026-12-31 InnerTube API 通道：未登录 watch 页简介为空时，用 player API 拿完整简介
+                // （含 t.me/订阅链接）；API 直连不通时返回空串自动退化，不影响主流程
+                const apiDesc = await fetchInnerTubePlayerDesc(vid);
+                if (apiDesc) ytScan = ytScan + "\n" + apiDesc;
+                if (!ytScan) continue;
+                const items = extractSubscriptionUrlsAndNodesFromText(ytScan, `YT视频-${vid}`, "youtube");
+                items.forEach(it => {
+                  if (it.type === "inline_nodes" && it.nodeCount > 0) upsertHuntedItem(it, existingUrls);
+                  else if ((it.type === "sub_url" || it.type === "page_url") && ytDynamicTargets < 12) {
+                    ytDynamicTargets++;
+                    candidateTargets.push({ channel: "youtube", name: it.name, url: it.url, group: "YouTube猎源", isHtmlPage: it.type === "page_url" });
+                  }
+                });
               }
             }
           } catch (_) {}
@@ -6803,8 +7045,14 @@
         const pct = Math.min(98, 35 + Math.round(((i + 1) / Math.max(1, uniqueTargets.length)) * 63));
         updateGlobalTaskProgress(`猎源验证 (${i + 1}/${uniqueTargets.length}): ${target.name}`, pct);
 
-        const res = await probeUrlDualChannel(target.url);
+        let res = await probeUrlDualChannel(target.url);
         if (taskCtrl.cancelled) break;
+        // 2026-12-31 对齐本地出口门禁：失败源延迟重试 1 次（间隔 5s），减少网络抖动误杀
+        if (!res || !res.body || !res.body.trim()) {
+          await sleep(5000);
+          if (taskCtrl.cancelled) break;
+          res = await probeUrlDualChannel(target.url);
+        }
         if (!res || !res.body || !res.body.trim()) {
           if (tHost) hostFailStreak[tHost] = (hostFailStreak[tHost] || 0) + 1;
           continue;
@@ -7097,6 +7345,10 @@
     function renderWeeklyReview() {
       if (document.hidden) { taskCtrl.needsUiFlushOnWake = true; return; }
       const retentionLimit = Number(document.getElementById("purgeRetentionDays")?.value) || 90;
+      // 2026-12-31 一键清理按钮实时显示可释放空间
+      const junkEst = estimateStorageUsage();
+      const junkEl = document.getElementById("btnJunkEst");
+      if (junkEl) junkEl.textContent = formatKB(junkEst.junk);
       const expiredList = state.deprecatedNodes.filter(d => daysBetween(d.deprecatedAt) >= retentionLimit);
       const isolatingList = state.deprecatedNodes.filter(d => daysBetween(d.deprecatedAt) < retentionLimit);
 
@@ -7212,6 +7464,93 @@
       saveState();
       renderWeeklyReview();
       showToast(`本周检讨完成！新归档 ${newlyDeprecated} 个异常节点`);
+      // 2026-12-31 需求：检讨完可直接全部清理，无需等 90 天
+      if (newlyDeprecated > 0 &&
+          confirm(`本周检讨归档了 ${newlyDeprecated} 个异常节点。\n是否立即全部清理（无需等 90 天）？`)) {
+        purgeNewlyDeprecatedNow();
+      }
+    }
+
+    function purgeNewlyDeprecatedNow() {
+      const before = state.deprecatedNodes.length;
+      state.deprecatedNodes = state.deprecatedNodes.filter(d => d.source !== "周检讨归档");
+      const removed = before - state.deprecatedNodes.length;
+      if (removed === 0) return showToast(`当前没有待清理的检讨归档节点`);
+      state.purgedHistoryCount += removed;
+      saveState();
+      renderWeeklyReview();
+      showToast(`🗑️ 已立即清理本次检讨归档的 ${removed} 个节点（未等 90 天）`);
+    }
+
+    function purgeAllDeprecatedNodes() {
+      const n = state.deprecatedNodes.length;
+      if (n === 0) return showToast(`墓碑库已空，无需清理`);
+      if (!confirm(`确认立即清理全部 ${n} 个已检讨节点（含手动废弃）？\n清理后这些节点不再被隔离，拉取时可能再次入池。`)) return;
+      state.purgedHistoryCount += n;
+      state.deprecatedNodes = [];
+      saveState();
+      renderWeeklyReview();
+      showToast(`🗑️ 已立即清理全部 ${n} 个已检讨节点`);
+    }
+
+    // ===== 2026-12-31 存储占用统计 + 一键清理（解决「拉取节点一多报空间不足」）=====
+    function formatKB(bytes) {
+      if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + " MB";
+      if (bytes >= 1024) return (bytes / 1024).toFixed(1) + " KB";
+      return bytes + " B";
+    }
+    function estimateStorageUsage() {
+      const dbSize = (obj) => {
+        try { return new Blob([JSON.stringify(obj)]).size; } catch (_) {
+          return JSON.stringify(obj).length * 2;
+        }
+      };
+      const keepBatches = new Set(["2026-10-23", "2026-10-26", state.currentBatchKey]);
+      const keepBatchBytes = Object.entries(BATCH_DB)
+        .filter(([k]) => keepBatches.has(k))
+        .reduce((s, [, v]) => s + dbSize(v), 0);
+      const batchBytes = dbSize(BATCH_DB);
+      const summaryBytes = dbSize(SUMMARY_DB);
+      const top500Bytes = dbSize(TOP500_DB);
+      const harvestedBytes = dbSize(harvestedBatches);
+      const depBytes = dbSize(state.deprecatedNodes);
+      const used = batchBytes + summaryBytes + top500Bytes + harvestedBytes + depBytes;
+      const junk = Math.max(0, batchBytes - keepBatchBytes) + summaryBytes + top500Bytes + harvestedBytes + depBytes;
+      return { used, junk };
+    }
+
+    function clearJunkDataNow() {
+      const { used, junk } = estimateStorageUsage();
+      if (junk <= 0) return showToast(`✅ 没有可清理的历史数据`);
+      const keepBatches = new Set(["2026-10-23", "2026-10-26", state.currentBatchKey]);
+      const oldBatchKeys = Object.keys(BATCH_DB).filter(k => !keepBatches.has(k));
+      const oldSummaryKeys = Object.keys(SUMMARY_DB).filter(k => k !== state.currentBatchKey);
+      const depN = state.deprecatedNodes.length;
+      const hbN = Object.keys(harvestedBatches).length;
+      const topN = Object.keys(TOP500_DB).length;
+      if (!confirm(`确认一键清理无用节点与历史数据？\n\n将清理：\n• 历史测试批次 ${oldBatchKeys.length} 个（保留当前批次与 2 个种子批次）\n• 跨轮汇总 ${oldSummaryKeys.length} 个\n• Top500 库 ${topN} 个日期\n• 拉取账本 ${hbN} 批\n• 已检讨节点 ${depN} 个\n\n预计释放约 ${formatKB(junk)}，当前占用 ${formatKB(used)}。\n清理后历史不可恢复！`)) return;
+
+      oldBatchKeys.forEach(k => delete BATCH_DB[k]);
+      oldSummaryKeys.forEach(k => delete SUMMARY_DB[k]);
+      Object.keys(TOP500_DB).forEach(k => delete TOP500_DB[k]);
+      Object.keys(harvestedBatches).forEach(k => delete harvestedBatches[k]);
+      state.purgedHistoryCount += depN;
+      state.deprecatedNodes = [];
+
+      // 双清：原生文件整体重写 + localStorage（含旧版本遗留的大数据 key）
+      nativeClearBigData();
+      if (!nativeSaveBig("batches", JSON.stringify(BATCH_DB))) safeSetLocalStorage("v2_batches_v2", JSON.stringify(BATCH_DB));
+      if (!nativeSaveBig("summary", JSON.stringify(SUMMARY_DB))) safeSetLocalStorage("v2_summary_db_v1", JSON.stringify(SUMMARY_DB));
+      if (!nativeSaveBig("top500", JSON.stringify(TOP500_DB))) safeSetLocalStorage("v2_top500_db_v1", JSON.stringify(TOP500_DB));
+      if (!nativeSaveBig("harvested", JSON.stringify(harvestedBatches))) safeSetLocalStorage("v2_harvested_batches_v1", JSON.stringify(harvestedBatches));
+      safeSetLocalStorage("v2_deprecated_v2", JSON.stringify(state.deprecatedNodes));
+      safeSetLocalStorage("v2_purged_cnt", String(state.purgedHistoryCount));
+      ["v2_batches_v2", "v2_summary_db_v1", "v2_top500_db_v1", "v2_harvested_batches_v1"].forEach(k => {
+        try { localStorage.removeItem(k); } catch (_) {}
+      });
+
+      renderWeeklyReview();
+      showToast(`🧹 一键清理完成！释放约 ${formatKB(junk)} 空间`);
     }
 
     function purgeExpiredDeprecatedNodes() {
