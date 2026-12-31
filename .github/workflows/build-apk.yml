@@ -36,7 +36,7 @@ jobs:
           npm run prepare:www
           npx cap add android
           npx cap sync android
-          curl -sSL -o xray-android.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-android-arm64-v8a.zip
+          curl -sSL -o xray-android.zip https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-android-arm64-v8a.zip
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
           unzip -p xray-android.zip xray > android/app/src/main/jniLibs/arm64-v8a/libxray.so
           chmod 755 android/app/src/main/jniLibs/arm64-v8a/libxray.so

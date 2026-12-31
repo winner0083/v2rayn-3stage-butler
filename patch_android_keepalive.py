@@ -451,27 +451,10 @@ public class XrayBenchEngine {
     }
 
     public static File getXrayBinary(Context ctx) {
-        File nativeFile = new File(ctx.getApplicationInfo().nativeLibraryDir, "libxray.so");
-        if (!nativeFile.exists()) return nativeFile;
-        // 2026-12-31 修复：Android 10+ nativeLibraryDir 为 noexec（只能 dlopen 不能 exec），
-        // ProcessBuilder 直接执行会失败导致全部节点 0 通（xray_start_fail）。
-        // 首次运行把二进制复制到 app 私有 filesDir（data 分区可执行）+ chmod 755。
-        File out = new File(ctx.getFilesDir(), "xray");
-        if (out.exists() && out.length() == nativeFile.length()) return out;
-        try {
-            java.io.InputStream is = new java.io.FileInputStream(nativeFile);
-            java.io.OutputStream os = new java.io.FileOutputStream(out);
-            byte[] buf = new byte[1 << 20];
-            int n;
-            while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
-            is.close();
-            os.close();
-            out.setExecutable(true, true);
-            out.setReadable(true, false);
-            return out;
-        } catch (Exception e) {
-            return nativeFile;
-        }
+        // 2026-12-31 回退：旧版（v2.0，11-11 交付）直接执行 nativeLibraryDir/libxray.so 在真机实测正常；
+        // filesDir 复制版反而触发 0 通（Android SELinux 限制 app 执行私有目录二进制）。
+        // 因此恢复直接返回 nativeLibraryDir 路径（配合 libxray.so 固定 Xray v26.11.9 版本）。
+        return new File(ctx.getApplicationInfo().nativeLibraryDir, "libxray.so");
     }
 
     public static boolean isXrayAvailable(Context ctx) {
